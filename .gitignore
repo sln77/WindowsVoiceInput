@@ -1,0 +1,25 @@
+# Виртуальное окружение и кэш Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Сборка PyInstaller
+build/
+dist/
+*.spec
+
+# Тяжёлые веса моделей (скачиваются через download_models.py)
+models/
+
+# Личные настройки, логи ошибок и история диктовок пользователя
+data/
+*.log
+
+# Временные файлы
+diag.py
+LocalASR_three.md
+.DS_Store
+Thumbs.db
