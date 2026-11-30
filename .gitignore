@@ -5,20 +5,33 @@ env/
 __pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
 
-# Сборка PyInstaller
+# Сборка PyInstaller и установщик Inno Setup
 build/
 dist/
 *.spec
+*.exe
+*.iss
+Output/
+build_exe.bat.txt
 
 # Тяжёлые веса моделей (скачиваются через download_models.py)
 models/
+*.onnx
+*.onnx.data
+*.safetensors
 
 # Личные настройки, логи ошибок и история диктовок пользователя
 data/
+config.json
+history.jsonl
 *.log
 
-# Временные файлы
+# IDE, ОС и временные отладочные файлы
+.vscode/
+.idea/
+tests/
 diag.py
 LocalASR_three.md
 .DS_Store

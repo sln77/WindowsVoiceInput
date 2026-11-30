@@ -5,7 +5,7 @@ from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from app.asr_engine import ASRWorker
-from app.audio_capture import AudioCapture
+from app.audio_capture import AudioCapture, reinit_audio_backend
 from app.autostart import set_autostart
 from app.config import AppConfig, load_config, save_config
 from app.history import append_history
@@ -52,6 +52,7 @@ class VoiceInputController(QObject):
         self.app = app
         self.cfg: AppConfig = load_config()
         self._busy_recognizing = False
+        self._busy_loading = True
 
         self.icon_idle = make_tray_icon("#22c55e")
         self.icon_rec = make_tray_icon("#ef4444")
@@ -61,6 +62,8 @@ class VoiceInputController(QObject):
         self.overlay = StatusOverlay()
         self.settings_win = SettingsWindow(self.cfg)
         self.settings_win.settings_applied.connect(self.on_settings_applied)
+        self.settings_win.refresh_mics_requested.connect(self.refresh_microphones)
+        self.settings_win.quit_requested.connect(self.quit_app)
 
         self.tray = QSystemTrayIcon(self.icon_loading, self)
         self.tray.setToolTip("Windows Voice Input (загрузка модели...)")
@@ -88,6 +91,7 @@ class VoiceInputController(QObject):
         self.request_load_model.connect(self.asr_worker.load_models)
         self.request_recognize.connect(self.asr_worker.recognize)
         self.asr_worker.model_loaded.connect(self.on_model_loaded)
+        self.asr_worker.model_status.connect(self.on_model_status)
         self.asr_worker.model_error.connect(self.on_model_error)
         self.asr_worker.transcription_ready.connect(self.on_transcription_ready)
         self.asr_thread.start()
@@ -107,7 +111,19 @@ class VoiceInputController(QObject):
             self.settings_win.set_mic_status(f"Ошибка: {e}")
             self.tray.showMessage("Ошибка микрофона", str(e), QSystemTrayIcon.MessageIcon.Warning)
 
+    @Slot()
+    def refresh_microphones(self) -> None:
+        if self.audio.is_recording:
+            return
+        selected_label = self.settings_win.mic_combo.currentText()
+        selected_idx = self.settings_win.mic_combo.currentData()
+        self.audio.close_stream()
+        reinit_audio_backend()
+        self.settings_win.populate_mics(keep_device=selected_idx, keep_label=selected_label)
+        self._open_mic(self.settings_win.mic_combo.currentData())
+
     def show_settings(self) -> None:
+        self.refresh_microphones()
         self.settings_win.refresh_history()
         self.settings_win.show()
         self.settings_win.raise_()
@@ -119,13 +135,21 @@ class VoiceInputController(QObject):
             self.show_settings()
 
     @Slot(str)
+    def on_model_status(self, msg: str) -> None:
+        self.tray.setToolTip(f"Windows Voice Input — {msg}")
+        self.settings_win.set_engine_status(msg)
+
+    @Slot(str)
     def on_model_loaded(self, device_label: str) -> None:
+        self._busy_loading = False
         self.tray.setIcon(self.icon_idle)
         self.tray.setToolTip(f"Voice Input готов ({device_label})")
         self.settings_win.set_engine_status(f"Готов ({device_label})")
+        self.settings_win.refresh_quant_labels()
 
     @Slot(str)
     def on_model_error(self, msg: str) -> None:
+        self._busy_loading = False
         self._busy_recognizing = False
         self.tray.setIcon(self.icon_idle)
         self.overlay.show_state("idle")
@@ -134,7 +158,7 @@ class VoiceInputController(QObject):
 
     @Slot()
     def on_hotkey_pressed(self) -> None:
-        if self._busy_recognizing:
+        if self._busy_recognizing or self._busy_loading:
             return
 
         if not self.audio.is_recording:
@@ -200,8 +224,9 @@ class VoiceInputController(QObject):
         self._open_mic(new_cfg.mic_device)
 
         if reload_engine:
+            self._busy_loading = True
             self.tray.setIcon(self.icon_loading)
-            self.settings_win.set_engine_status("Перезагрузка движка...")
+            self.settings_win.set_engine_status("Подготовка движка...")
             self.request_load_model.emit(new_cfg)
 
     def quit_app(self) -> None:
@@ -209,6 +234,8 @@ class VoiceInputController(QObject):
         self.audio.close_stream()
         self.asr_thread.quit()
         self.asr_thread.wait(2000)
+        self.settings_win.hide()
+        self.overlay.hide()
         self.tray.hide()
         self.app.quit()
 
@@ -221,6 +248,7 @@ def main():
         pass
 
     app = QApplication(sys.argv)
+    app.setStyle("Fusion")
     app.setQuitOnLastWindowClosed(False)
 
     icon_path = get_resource_dir() / "icon.ico"

@@ -35,7 +35,11 @@ def get_data_dir() -> Path:
 
 
 def get_asr_model_dir() -> Path:
-    return get_resource_dir() / "models" / "gigaam-v3-e2e-rnnt"
+    return get_resource_dir() / "models" / "gigaam-v4-e2e-rnnt"
+
+
+def get_asr_cache_dir() -> Path:
+    return get_data_dir() / "models" / "gigaam-v4-e2e-rnnt"
 
 
 def get_vad_model_dir() -> Path:

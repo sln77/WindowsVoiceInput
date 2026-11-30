@@ -8,10 +8,10 @@ from app.paths import get_data_dir
 
 @dataclass
 class AppConfig:
-    hotkey: str = "ctrl+alt+space"
+    hotkey: str = "f2"
     record_mode: str = "auto_stop"  # "auto_stop" | "toggle" | "push_to_talk"
-    device: str = "cpu"             # "cpu" | "dml"
-    quantization: str = "int8"      # "int8" (для скачанной модели)
+    device: str = "cpu"             # "cpu"
+    quantization: str = "fp16"      # "fp16" | "int8"
     use_vad_segmentation: bool = True
 
     # Параметры Silero VAD
@@ -38,7 +38,11 @@ def load_config() -> AppConfig:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             valid = {k: v for k, v in data.items() if k in AppConfig.__dataclass_fields__}
-            return AppConfig(**valid)
+            cfg = AppConfig(**valid)
+            if cfg.quantization not in ("fp16", "int8"):
+                cfg.quantization = "fp16"
+            cfg.device = "cpu"
+            return cfg
         except Exception:
             pass
     cfg = AppConfig()

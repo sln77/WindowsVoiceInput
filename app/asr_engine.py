@@ -7,79 +7,76 @@ import onnxruntime as ort
 from PySide6.QtCore import QObject, Signal, Slot
 
 from app.config import AppConfig
-from app.paths import get_asr_model_dir, get_vad_model_dir
+from app.gigaam_v4 import ADVANCE_NAME, GigaAMv4ASR, ensure_encoder_model
+from app.paths import get_asr_cache_dir, get_asr_model_dir, get_vad_model_dir
 
 ort.set_default_logger_severity(3)
 
 
 class ASRWorker(QObject):
-    model_loaded = Signal(str)          # Фактически активный провайдер ("CPU" / "DirectML")
+    model_loaded = Signal(str)          # Фактически активный провайдер и точность ("CPU · INT8" / "DirectML (GPU) · FP16")
+    model_status = Signal(str)          # Промежуточный статус загрузки / конвертации FP16 -> INT8
     model_error = Signal(str)
     transcription_ready = Signal(str, float, float, str)  # text, audio_sec, infer_sec, device
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._model = None
+        self._model: Optional[GigaAMv4ASR] = None
         self._vad = None
-        self._active_device_label = "CPU"
+        self._active_device_label = "CPU · FP16"
 
     @Slot(object)
     def load_models(self, cfg: AppConfig) -> None:
         asr_dir = get_asr_model_dir()
+        cache_dir = get_asr_cache_dir()
         vad_dir = get_vad_model_dir()
 
         if not asr_dir.exists() or not vad_dir.exists():
             self.model_error.emit(
-                "Не найдена папка models/. Запустите download_models.py для скачивания весов."
+                "Не найдена папка models/. Запустите download_models.py для скачивания и экспорта моделей."
             )
             return
 
         # VAD всегда на CPU: он микроскопический и быстрее без GPU-накладных расходов
+        if self._vad is None:
+            self.model_status.emit("Загрузка Silero VAD...")
+            try:
+                self._vad = onnx_asr.load_vad(
+                    "silero",
+                    path=str(vad_dir),
+                    providers=["CPUExecutionProvider"],
+                )
+            except Exception as e:
+                self.model_error.emit(f"Ошибка загрузки Silero VAD: {e}")
+                return
+
+        quant = cfg.quantization if cfg.quantization in ("fp16", "int8") else "fp16"
         try:
-            self._vad = onnx_asr.load_vad(
-                "silero",
-                path=str(vad_dir),
-                providers=["CPUExecutionProvider"],
+            encoder_path = ensure_encoder_model(
+                asr_dir,
+                cache_dir,
+                quant,
+                status_cb=self.model_status.emit,
             )
         except Exception as e:
-            self.model_error.emit(f"Ошибка загрузки Silero VAD: {e}")
+            self.model_error.emit(f"Ошибка подготовки модели ({quant.upper()}): {e}")
             return
 
-        available = set(ort.get_available_providers())
-        use_dml = cfg.device == "dml" and "DmlExecutionProvider" in available
+        advance_path = asr_dir / ADVANCE_NAME
+        label = f"CPU · {quant.upper()}"
 
-        if use_dml:
-            providers = ["DmlExecutionProvider", "CPUExecutionProvider"]
-            label = "DirectML (GPU)"
-        else:
-            providers = ["CPUExecutionProvider"]
-            label = "CPU"
-
+        self.model_status.emit(f"Загрузка GigaAM-v4 ({label})...")
         try:
-            self._model = onnx_asr.load_model(
-                "gigaam-v3-e2e-rnnt",
-                path=str(asr_dir),
-                quantization=cfg.quantization,
-                providers=providers,
+            self._model = GigaAMv4ASR(
+                encoder_path=encoder_path,
+                advance_path=advance_path,
+                asr_dir=asr_dir,
+                encoder_providers=["CPUExecutionProvider"],
             )
             self._active_device_label = label
-        except Exception as dml_err:
-            if use_dml:
-                # Откат на CPU, если драйвер GPU не принял модель
-                try:
-                    self._model = onnx_asr.load_model(
-                        "gigaam-v3-e2e-rnnt",
-                        path=str(asr_dir),
-                        quantization=cfg.quantization,
-                        providers=["CPUExecutionProvider"],
-                    )
-                    self._active_device_label = "CPU (откат с DirectML)"
-                except Exception as cpu_err:
-                    self.model_error.emit(f"Ошибка загрузки ASR: {cpu_err}")
-                    return
-            else:
-                self.model_error.emit(f"Ошибка загрузки ASR: {dml_err}")
-                return
+        except Exception as cpu_err:
+            self.model_error.emit(f"Ошибка загрузки ASR: {cpu_err}")
+            return
 
         self.model_loaded.emit(self._active_device_label)
 
@@ -93,34 +90,36 @@ class ASRWorker(QObject):
             self.transcription_ready.emit("", 0.0, 0.0, self._active_device_label)
             return
 
-        audio_sec = len(audio) / 16000.0
+        audio_f32 = audio.astype(np.float32, copy=False)
+        audio_sec = len(audio_f32) / 16000.0
         t0 = time.perf_counter()
 
         try:
             if cfg.use_vad_segmentation and self._vad is not None:
-                vad_kwargs = {
-                    "threshold": cfg.vad_threshold,
-                    "min_speech_duration_ms": cfg.vad_min_speech_ms,
-                    "min_silence_duration_ms": cfg.vad_min_silence_ms,
-                    "speech_pad_ms": cfg.vad_speech_pad_ms,
-                }
-                try:
-                    vad_model = self._model.with_vad(self._vad, **vad_kwargs)
-                except TypeError:
-                    vad_model = self._model.with_vad(self._vad)
-
-                segments = list(vad_model.recognize(audio, sample_rate=16000))
+                segments = list(
+                    next(
+                        self._vad.segment_batch(
+                            audio_f32[np.newaxis, :],
+                            np.array([audio_f32.shape[0]], dtype=np.int64),
+                            16000,
+                            threshold=cfg.vad_threshold,
+                            min_speech_duration_ms=cfg.vad_min_speech_ms,
+                            min_silence_duration_ms=cfg.vad_min_silence_ms,
+                            speech_pad_ms=cfg.vad_speech_pad_ms,
+                        )
+                    )
+                )
                 parts = []
-                for seg in segments:
-                    txt = seg.text if hasattr(seg, "text") else str(seg)
-                    txt = txt.strip()
+                for start, end in segments:
+                    seg_audio = audio_f32[start:end]
+                    if seg_audio.size < 1600:
+                        continue
+                    txt = self._model.recognize(seg_audio).strip()
                     if txt:
                         parts.append(txt)
                 text = " ".join(parts).strip()
             else:
-                # GigaAM поддерживает до ~25-30 сек за один проход
-                res = self._model.recognize(audio, sample_rate=16000)
-                text = (res.text if hasattr(res, "text") else str(res)).strip()
+                text = self._model.recognize(audio_f32).strip()
 
         except Exception as e:
             self.model_error.emit(f"Ошибка распознавания: {e}")

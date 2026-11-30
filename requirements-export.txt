@@ -1,0 +1,8 @@
+# Зависимости только для однократного скачивания и экспорта ai-sage/GigaAM-v4 в ONNX (download_models.py).
+# В итоговый WindowsVoiceInput.exe эти пакеты не включаются.
+torch>=2.2.0
+torchaudio>=2.2.0
+transformers>=4.45.0,<5.0.0
+omegaconf>=2.3.0
+soundfile>=0.12.1
+tqdm>=4.66.0

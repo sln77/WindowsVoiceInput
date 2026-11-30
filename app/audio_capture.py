@@ -22,6 +22,15 @@ def _log_error(msg: str) -> None:
         pass
 
 
+def reinit_audio_backend() -> None:
+    """Перезапускает PortAudio, чтобы sounddevice увидел подключённые после старта микрофоны."""
+    if hasattr(sd, "_terminate") and hasattr(sd, "_initialize"):
+        try:
+            sd._terminate()
+        finally:
+            sd._initialize()
+
+
 class AudioCapture(QObject):
     speech_activity = Signal(bool)
     auto_stop_triggered = Signal()

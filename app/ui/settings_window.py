@@ -1,19 +1,25 @@
 # app/ui/settings_window.py
 import pyperclip
 import sounddevice as sd
-from PySide6.QtCore import Property, QEasingCurve, QPoint, QPropertyAnimation, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPen, QPixmap
+from PySide6.QtCore import Property, QEasingCurve, QEvent, QObject, QPoint, QPointF, QPropertyAnimation, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QAbstractItemView,
+    QApplication,
     QComboBox,
-    QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QKeySequenceEdit,
     QLabel,
+    QLineEdit,
+    QListView,
     QPushButton,
+    QSizePolicy,
     QSlider,
+    QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -23,7 +29,9 @@ from PySide6.QtWidgets import (
 )
 
 from app.config import AppConfig
+from app.gigaam_v4 import has_int8_encoder
 from app.history import clear_history, load_history
+from app.paths import get_asr_cache_dir, get_asr_model_dir
 
 
 def _make_title_icon(kind: str, color: str = "#cbd5e1") -> QIcon:
@@ -52,6 +60,291 @@ def _make_title_icon(kind: str, color: str = "#cbd5e1") -> QIcon:
     return QIcon(pix)
 
 
+def _make_refresh_icon(color: str = "#78f0bc") -> QIcon:
+    """Рисует векторную иконку обновления списка микрофонов."""
+    pix = QPixmap(32, 32)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(color), 2.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    # Незамкнутая дуга 290° по часовой стрелке + стрелка
+    p.drawArc(7, 7, 18, 18, 40 * 16, 290 * 16)
+    p.drawLine(22, 6, 24, 12)
+    p.drawLine(18, 12, 24, 12)
+    p.end()
+    return QIcon(pix)
+
+
+class RoundedComboBox(QComboBox):
+    """QComboBox с единым скруглённым корпусом, выровненным текстом и чёткой стрелкой."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(38)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(0)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setItemDelegate(QStyledItemDelegate(self))
+        view = QListView(self)
+        view.setFrameShape(QFrame.Shape.NoFrame)
+        view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        view.viewport().setAutoFillBackground(False)
+        self.setView(view)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        popup_open = self.view().isVisible()
+        if self.hasFocus() or popup_open:
+            border_color = QColor("#78f0bc")
+        elif self.underMouse():
+            border_color = QColor("#5b637d")
+        else:
+            border_color = QColor("#444a5e")
+
+        p.setBrush(QColor("#262934"))
+        p.setPen(QPen(border_color, 1.0))
+        p.drawRoundedRect(rect, 11.0, 11.0)
+
+        text_rect = QRectF(14.0, 0.0, max(10.0, float(self.width()) - 46.0), float(self.height()))
+        elided = p.fontMetrics().elidedText(
+            self.currentText(), Qt.TextElideMode.ElideRight, int(text_rect.width())
+        )
+        p.setPen(QColor("#e4e7ef"))
+        p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
+
+        pen = QPen(
+            QColor("#78f0bc"),
+            1.8,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+            Qt.PenJoinStyle.RoundJoin,
+        )
+        p.setPen(pen)
+        cx = float(self.width() - 18)
+        cy = float(self.height()) / 2.0
+        p.drawLine(QPointF(cx - 4.0, cy - 2.0), QPointF(cx, cy + 2.5))
+        p.drawLine(QPointF(cx, cy + 2.5), QPointF(cx + 4.0, cy - 2.0))
+        p.end()
+
+    def showPopup(self) -> None:
+        popup = self.view().window()
+        if popup is not None and popup is not self.window():
+            popup.setObjectName("ComboPopup")
+            popup.setAutoFillBackground(False)
+            if not popup.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground):
+                popup.setWindowFlags(
+                    Qt.WindowType.Popup
+                    | Qt.WindowType.FramelessWindowHint
+                    | Qt.WindowType.NoDropShadowWindowHint
+                )
+                popup.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+                popup.setStyleSheet("QFrame#ComboPopup { background: transparent; border: none; }")
+        super().showPopup()
+        if popup is not None and popup is not self.window():
+            pos = self.mapToGlobal(QPoint(0, self.height() + 4))
+            popup.move(pos.x(), pos.y())
+
+
+class StatusBox(QLabel):
+    """Статусная строка в едином стиле, высоте и выравнивании с полями ввода."""
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(text, parent)
+        self.setFixedHeight(38)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(0)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        p.setBrush(QColor("#262934"))
+        p.setPen(QPen(QColor("#444a5e"), 1.0))
+        p.drawRoundedRect(rect, 11.0, 11.0)
+
+        text_rect = QRectF(14.0, 0.0, max(10.0, float(self.width()) - 28.0), float(self.height()))
+        elided = p.fontMetrics().elidedText(
+            self.text(), Qt.TextElideMode.ElideRight, int(text_rect.width())
+        )
+        p.setPen(QColor("#78f0bc"))
+        p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
+        p.end()
+
+
+class HotkeyField(QFrame):
+    """Поле горячей клавиши с ровной рамкой, центрированным и цветным текстом."""
+
+    def __init__(self, hotkey: str, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(38)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(0)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._focused = False
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 0, 14, 0)
+        layout.setSpacing(0)
+
+        self.edit = QKeySequenceEdit(QKeySequence(hotkey), self)
+        self.edit.setFixedHeight(26)
+        self.edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.edit.setStyleSheet(
+            "QKeySequenceEdit { background: transparent; border: none; padding: 0px; margin: 0px; "
+            "color: #78f0bc; font-size: 13px; font-weight: 600; }"
+        )
+        self.edit.installEventFilter(self)
+
+        line_edit = self.edit.findChild(QLineEdit)
+        if line_edit is not None:
+            line_edit.setFrame(False)
+            line_edit.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+            line_edit.setTextMargins(0, 0, 0, 0)
+            pal = line_edit.palette()
+            pal.setColor(QPalette.ColorRole.Base, QColor("#262934"))
+            pal.setColor(QPalette.ColorRole.Text, QColor("#78f0bc"))
+            pal.setColor(QPalette.ColorRole.PlaceholderText, QColor("#8f96aa"))
+            line_edit.setPalette(pal)
+            line_edit.setStyleSheet(
+                "background: transparent; border: none; color: #78f0bc; "
+                "font-size: 13px; font-weight: 600; padding: 0px; margin: 0px;"
+            )
+            line_edit.installEventFilter(self)
+
+        layout.addWidget(self.edit, 1, Qt.AlignmentFlag.AlignVCenter)
+
+    def keySequence(self) -> QKeySequence:
+        return self.edit.keySequence()
+
+    def mousePressEvent(self, event) -> None:
+        self.edit.setFocus()
+        super().mousePressEvent(event)
+
+    def eventFilter(self, obj, event) -> bool:
+        etype = event.type()
+        if etype == QEvent.Type.FocusIn:
+            self._focused = True
+            self.update()
+        elif etype == QEvent.Type.FocusOut:
+            self._focused = False
+            self.update()
+        return super().eventFilter(obj, event)
+
+    def enterEvent(self, event) -> None:
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        if self._focused:
+            border_color = QColor("#78f0bc")
+        elif self.underMouse():
+            border_color = QColor("#5b637d")
+        else:
+            border_color = QColor("#444a5e")
+
+        p.setBrush(QColor("#262934"))
+        p.setPen(QPen(border_color, 1.0))
+        p.drawRoundedRect(rect, 11.0, 11.0)
+        p.end()
+
+
+class RoundedToolTip(QWidget):
+    """Собственный полупрозрачно-скруглённый тултип без прямоугольной подложки Windows."""
+
+    def __init__(self):
+        super().__init__(
+            None,
+            Qt.WindowType.ToolTip
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint
+            | Qt.WindowType.WindowTransparentForInput,
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self._text = ""
+
+    def show_tip(self, text: str, global_pos: QPoint) -> None:
+        self._text = text
+        font = self.font()
+        font.setFamily("Segoe UI")
+        font.setPixelSize(12)
+        self.setFont(font)
+
+        rect = self.fontMetrics().boundingRect(text)
+        w = rect.width() + 22
+        h = rect.height() + 14
+        self.resize(w, h)
+
+        screen = QApplication.screenAt(global_pos) or QApplication.primaryScreen()
+        x = global_pos.x() + 10
+        y = global_pos.y() + 18
+        if screen is not None:
+            avail = screen.availableGeometry()
+            if x + w > avail.right() - 6:
+                x = max(avail.left() + 6, global_pos.x() - w - 8)
+            if y + h > avail.bottom() - 6:
+                y = max(avail.top() + 6, global_pos.y() - h - 8)
+        self.move(x, y)
+        self.show()
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        p.setBrush(QColor("#242731"))
+        p.setPen(QPen(QColor("#44495e"), 1.0))
+        p.drawRoundedRect(r, 8.0, 8.0)
+        p.setPen(QColor("#e4e7ef"))
+        p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._text)
+        p.end()
+
+
+class ToolTipFilter(QObject):
+    """Перехватывает стандартные прямоугольные QToolTip внутри SettingsWindow."""
+
+    def __init__(self, owner: QWidget):
+        super().__init__(owner)
+        self._owner = owner
+        self._tip = RoundedToolTip()
+
+    def hide_tip(self) -> None:
+        if self._tip.isVisible():
+            self._tip.hide()
+
+    def eventFilter(self, obj, event) -> bool:
+        etype = event.type()
+        if isinstance(obj, QWidget) and obj.window() is self._owner:
+            if etype == QEvent.Type.ToolTip:
+                text = obj.toolTip().strip()
+                if text:
+                    self._tip.show_tip(text, event.globalPos())
+                else:
+                    self._tip.hide()
+                return True
+            if etype in (
+                QEvent.Type.Leave,
+                QEvent.Type.MouseButtonPress,
+                QEvent.Type.Hide,
+                QEvent.Type.WindowDeactivate,
+            ):
+                self.hide_tip()
+        return super().eventFilter(obj, event)
+
+
 class TitleBar(QWidget):
     """Кастомная шапка окна в цвет основного UI с перетаскиванием."""
 
@@ -74,7 +367,7 @@ class TitleBar(QWidget):
         text_col.setSpacing(1)
         title = QLabel("Windows Voice Input")
         title.setStyleSheet("font-size: 16px; font-weight: 700; color: #f0f3fa; background: transparent;")
-        subtitle = QLabel("GigaAM v3 E2E RNN-T  •  Silero VAD")
+        subtitle = QLabel("GigaAM v4 E2E RNN-T (RU/EN)  •  Silero VAD")
         subtitle.setObjectName("SubTitle")
         text_col.addWidget(title)
         text_col.addWidget(subtitle)
@@ -90,7 +383,7 @@ class TitleBar(QWidget):
         btn_min = self._make_btn("min", "Свернуть")
         btn_min.clicked.connect(self.min_clicked.emit)
 
-        btn_close = self._make_btn("close", "Закрыть в трей")
+        btn_close = self._make_btn("close", "Закрыть приложение")
         btn_close.setObjectName("TitleCloseBtn")
         btn_close.clicked.connect(self.close_clicked.emit)
 
@@ -223,11 +516,17 @@ class NeoSlider(QWidget):
 
 STYLESHEET = """
 QWidget#SettingsRoot {
-    background-color: #2e313d;
-    border: 1px solid #3f4456;
+    background: transparent;
+    border: none;
     font-family: "Segoe UI", sans-serif;
     font-size: 13px;
     color: #e4e7ef;
+}
+
+QFrame#SettingsShell {
+    background-color: #2e313d;
+    border: 1px solid #44495e;
+    border-radius: 18px;
 }
 
 QWidget#TabPage {
@@ -293,23 +592,13 @@ QLabel#SubTitle {
     font-size: 12px;
 }
 
-QLabel#StatusPill {
-    background-color: #262934;
-    color: #78f0bc;
-    border-radius: 10px;
-    padding: 6px 12px;
-    border-top: 1px solid rgba(0, 0, 0, 0.42);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-}
-
 QLabel#ValueBadge {
     background-color: #262934;
     color: #78f0bc;
     font-weight: 600;
     border-radius: 10px;
     padding: 4px 8px;
-    border-top: 1px solid rgba(0, 0, 0, 0.42);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    border: 1px solid #444a5e;
 }
 
 /* Вкладки */
@@ -346,45 +635,45 @@ QTabBar::tab:selected {
     border: 1px solid #78f0bc;
 }
 
-/* Поля ввода и выпадающие списки */
-QComboBox, QKeySequenceEdit {
-    background-color: #262934;
-    color: #e4e7ef;
-    border-radius: 12px;
-    padding: 8px 14px;
-    min-height: 20px;
-    border-top: 1px solid rgba(0, 0, 0, 0.45);
-    border-left: 1px solid rgba(0, 0, 0, 0.35);
-    border-right: 1px solid rgba(255, 255, 255, 0.05);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-}
-
-QComboBox:focus, QKeySequenceEdit:focus {
-    border: 1px solid #78f0bc;
-}
-
-QComboBox::drop-down {
+QFrame#ComboPopup {
+    background: transparent;
     border: none;
-    width: 28px;
-}
-
-QComboBox::down-arrow {
-    image: none;
-    border-left: 5px solid transparent;
-    border-right: 5px solid transparent;
-    border-top: 6px solid #78f0bc;
-    margin-right: 10px;
 }
 
 QComboBox QAbstractItemView {
-    background-color: #2b2e3a;
+    background-color: #262934;
     color: #e4e7ef;
-    border: 1px solid #44495c;
-    border-radius: 10px;
-    selection-background-color: #78f0bc;
-    selection-color: #1e222b;
-    padding: 4px;
+    border: 1px solid #444a5e;
+    border-radius: 11px;
+    padding: 5px;
     outline: 0;
+}
+
+QComboBox QAbstractItemView::item {
+    padding: 7px 12px;
+    border-radius: 8px;
+    min-height: 20px;
+}
+
+QComboBox QAbstractItemView::item:selected,
+QComboBox QAbstractItemView::item:hover {
+    background-color: #78f0bc;
+    color: #1e222b;
+}
+
+QToolButton#IconBtn {
+    background-color: #262934;
+    border-radius: 11px;
+    border: 1px solid #444a5e;
+}
+
+QToolButton#IconBtn:hover {
+    border: 1px solid #78f0bc;
+    background-color: #2d313f;
+}
+
+QToolButton#IconBtn:pressed {
+    background-color: #1f222b;
 }
 
 /* Слайдеры */
@@ -520,26 +809,41 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
 
 class SettingsWindow(QWidget):
     settings_applied = Signal(object, bool)  # (AppConfig, reload_engine_needed)
+    refresh_mics_requested = Signal()
+    quit_requested = Signal()
 
     def __init__(self, cfg: AppConfig):
         super().__init__()
         self._cfg = cfg
         self.setObjectName("SettingsRoot")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
-        self.setWindowTitle("Windows Voice Input — GigaAM v3")
+        self.setWindowTitle("Windows Voice Input — GigaAM v4")
         self.resize(650, 560)
         self.setStyleSheet(STYLESHEET)
 
-        outer = QVBoxLayout(self)
+        self._tooltip_filter = ToolTipFilter(self)
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.installEventFilter(self._tooltip_filter)
+
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        shell = QFrame()
+        shell.setObjectName("SettingsShell")
+        root_layout.addWidget(shell)
+
+        outer = QVBoxLayout(shell)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # Кастомная шапка в цвет UI + кнопка "Свернуть в трей"
+        # Кастомная шапка в цвет UI: трей / свернуть / закрыть приложение
         title_bar = TitleBar(self)
-        title_bar.tray_clicked.connect(self.hide)
+        title_bar.tray_clicked.connect(self._hide_to_tray)
         title_bar.min_clicked.connect(self.showMinimized)
-        title_bar.close_clicked.connect(self.hide)
+        title_bar.close_clicked.connect(self.quit_requested.emit)
         outer.addWidget(title_bar)
 
         body = QVBoxLayout()
@@ -559,43 +863,50 @@ class SettingsWindow(QWidget):
 
         card_input = QFrame()
         card_input.setObjectName("NeoCard")
-        form_main = QFormLayout(card_input)
+        form_main = QGridLayout(card_input)
         form_main.setContentsMargins(20, 18, 20, 18)
         form_main.setVerticalSpacing(14)
         form_main.setHorizontalSpacing(18)
+        form_main.setColumnStretch(0, 0)
+        form_main.setColumnStretch(1, 1)
 
-        self.hotkey_edit = QKeySequenceEdit(QKeySequence(cfg.hotkey))
-        form_main.addRow("Горячая клавиша:", self.hotkey_edit)
+        self.hotkey_edit = HotkeyField(cfg.hotkey)
+        form_main.addWidget(self._form_label("Горячая клавиша:"), 0, 0)
+        form_main.addWidget(self.hotkey_edit, 0, 1)
 
-        self.mode_combo = QComboBox()
+        self.mode_combo = RoundedComboBox()
         self.mode_combo.addItem("Авто-стоп по тишине (VAD)", "auto_stop")
         self.mode_combo.addItem("Ручной старт / стоп (Toggle)", "toggle")
         self.mode_combo.addItem("Удержание (Push-to-Talk)", "push_to_talk")
         idx = self.mode_combo.findData(cfg.record_mode)
         if idx >= 0:
             self.mode_combo.setCurrentIndex(idx)
-        form_main.addRow("Режим записи:", self.mode_combo)
+        form_main.addWidget(self._form_label("Режим записи:"), 1, 0)
+        form_main.addWidget(self.mode_combo, 1, 1)
 
-        self.mic_combo = QComboBox()
-        self.mic_combo.addItem("По умолчанию (системный)", None)
-        for i, dev in enumerate(sd.query_devices()):
-            if dev["max_input_channels"] > 0:
-                api_name = sd.query_hostapis(dev["hostapi"])["name"]
-                if "WDM-KS" in api_name:
-                    continue
-                self.mic_combo.addItem(f"[{api_name}] {dev['name']}", i)
+        self.mic_combo = RoundedComboBox()
+        self.populate_mics(keep_device=cfg.mic_device)
 
-        if cfg.mic_device is None:
-            self.mic_combo.setCurrentIndex(0)
-        else:
-            midx = self.mic_combo.findData(cfg.mic_device)
-            if midx >= 0:
-                self.mic_combo.setCurrentIndex(midx)
-        form_main.addRow("Микрофон:", self.mic_combo)
+        self.btn_refresh_mic = QToolButton()
+        self.btn_refresh_mic.setObjectName("IconBtn")
+        self.btn_refresh_mic.setIcon(_make_refresh_icon())
+        self.btn_refresh_mic.setIconSize(QSize(16, 16))
+        self.btn_refresh_mic.setFixedSize(38, 38)
+        self.btn_refresh_mic.setToolTip("Обновить список микрофонов")
+        self.btn_refresh_mic.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_refresh_mic.clicked.connect(self.refresh_mics_requested.emit)
 
-        self.mic_status_lbl = QLabel("Инициализация...")
-        self.mic_status_lbl.setObjectName("StatusPill")
-        form_main.addRow("Активный вход:", self.mic_status_lbl)
+        mic_row = QHBoxLayout()
+        mic_row.setContentsMargins(0, 0, 0, 0)
+        mic_row.setSpacing(8)
+        mic_row.addWidget(self.mic_combo, 1)
+        mic_row.addWidget(self.btn_refresh_mic)
+        form_main.addWidget(self._form_label("Микрофон:"), 2, 0)
+        form_main.addLayout(mic_row, 2, 1)
+
+        self.mic_status_lbl = StatusBox("Инициализация...")
+        form_main.addWidget(self._form_label("Активный вход:"), 3, 0)
+        form_main.addWidget(self.mic_status_lbl, 3, 1)
         tab_main_layout.addWidget(card_input)
 
         card_toggles = QFrame()
@@ -635,22 +946,26 @@ class SettingsWindow(QWidget):
 
         card_engine = QFrame()
         card_engine.setObjectName("NeoCard")
-        form_eng = QFormLayout(card_engine)
-        form_eng.setContentsMargins(20, 16, 20, 16)
-        form_eng.setVerticalSpacing(12)
+        form_eng = QGridLayout(card_engine)
+        form_eng.setContentsMargins(20, 18, 20, 18)
+        form_eng.setVerticalSpacing(14)
         form_eng.setHorizontalSpacing(18)
+        form_eng.setColumnStretch(0, 0)
+        form_eng.setColumnStretch(1, 1)
 
-        self.device_combo = QComboBox()
-        self.device_combo.addItem("CPU (int8 — рекомендуется, быстрый старт)", "cpu")
-        self.device_combo.addItem("GPU — DirectML (AMD / Intel / NVIDIA)", "dml")
-        didx = self.device_combo.findData(cfg.device)
-        if didx >= 0:
-            self.device_combo.setCurrentIndex(didx)
-        form_eng.addRow("Устройство инференса:", self.device_combo)
+        self.quant_combo = RoundedComboBox()
+        self.quant_combo.addItem("FP16 (базовая точность)", "fp16")
+        self.quant_combo.addItem("", "int8")
+        self.refresh_quant_labels()
+        qidx = self.quant_combo.findData(cfg.quantization)
+        if qidx >= 0:
+            self.quant_combo.setCurrentIndex(qidx)
+        form_eng.addWidget(self._form_label("Точность модели:"), 0, 0)
+        form_eng.addWidget(self.quant_combo, 0, 1)
 
-        self.engine_status_lbl = QLabel("Загрузка...")
-        self.engine_status_lbl.setObjectName("StatusPill")
-        form_eng.addRow("Статус движка:", self.engine_status_lbl)
+        self.engine_status_lbl = StatusBox("Загрузка...")
+        form_eng.addWidget(self._form_label("Статус движка:"), 1, 0)
+        form_eng.addWidget(self.engine_status_lbl, 1, 1)
 
         tab_vad_layout.addWidget(card_engine)
 
@@ -666,34 +981,41 @@ class SettingsWindow(QWidget):
             self._switch_row("Сегментация Silero VAD перед распознаванием", self.sw_vad_seg)
         )
 
-        form_sliders = QFormLayout()
+        form_sliders = QGridLayout()
         form_sliders.setVerticalSpacing(10)
         form_sliders.setHorizontalSpacing(16)
+        form_sliders.setColumnStretch(0, 0)
+        form_sliders.setColumnStretch(1, 1)
 
         self.sl_thresh = NeoSlider(
             10, 95, 5, int(round(cfg.vad_threshold * 100)), lambda v: f"{v / 100:.2f}"
         )
-        form_sliders.addRow("Порог речи:", self.sl_thresh)
+        form_sliders.addWidget(self._form_label("Порог речи:", height=28), 0, 0)
+        form_sliders.addWidget(self.sl_thresh, 0, 1)
 
         self.sl_auto_silence = NeoSlider(
             300, 5000, 100, cfg.auto_stop_silence_ms, lambda v: f"{v} мс"
         )
-        form_sliders.addRow("Пауза авто-стопа:", self.sl_auto_silence)
+        form_sliders.addWidget(self._form_label("Пауза авто-стопа:", height=28), 1, 0)
+        form_sliders.addWidget(self.sl_auto_silence, 1, 1)
 
         self.sl_min_speech = NeoSlider(
             50, 2000, 50, cfg.vad_min_speech_ms, lambda v: f"{v} мс"
         )
-        form_sliders.addRow("Мин. речь:", self.sl_min_speech)
+        form_sliders.addWidget(self._form_label("Мин. речь:", height=28), 2, 0)
+        form_sliders.addWidget(self.sl_min_speech, 2, 1)
 
         self.sl_min_silence = NeoSlider(
             100, 3000, 50, cfg.vad_min_silence_ms, lambda v: f"{v} мс"
         )
-        form_sliders.addRow("Мин. пауза VAD:", self.sl_min_silence)
+        form_sliders.addWidget(self._form_label("Мин. пауза VAD:", height=28), 3, 0)
+        form_sliders.addWidget(self.sl_min_silence, 3, 1)
 
         self.sl_pad = NeoSlider(
             0, 1000, 50, cfg.vad_speech_pad_ms, lambda v: f"{v} мс"
         )
-        form_sliders.addRow("Отступ по краям:", self.sl_pad)
+        form_sliders.addWidget(self._form_label("Отступ по краям:", height=28), 4, 0)
+        form_sliders.addWidget(self.sl_pad, 4, 1)
 
         vad_layout.addLayout(form_sliders)
         tab_vad_layout.addWidget(card_vad)
@@ -752,6 +1074,13 @@ class SettingsWindow(QWidget):
 
         self.refresh_history()
 
+    def _form_label(self, text: str, height: int = 38) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setFixedHeight(height)
+        lbl.setMinimumWidth(134)
+        lbl.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+        return lbl
+
     def _switch_row(self, title: str, switch: ToggleSwitch) -> QHBoxLayout:
         row = QHBoxLayout()
         lbl = QLabel(title)
@@ -763,8 +1092,45 @@ class SettingsWindow(QWidget):
     def set_engine_status(self, text: str) -> None:
         self.engine_status_lbl.setText(text)
 
+    def refresh_quant_labels(self) -> None:
+        idx = self.quant_combo.findData("int8")
+        if idx >= 0:
+            ready = has_int8_encoder(get_asr_model_dir(), get_asr_cache_dir())
+            suffix = "уже готова" if ready else "конвертация из FP16 при выборе"
+            self.quant_combo.setItemText(idx, f"INT8 (сжатая, быстрая на CPU — {suffix})")
+
     def set_mic_status(self, text: str) -> None:
         self.mic_status_lbl.setText(text)
+
+    def populate_mics(self, keep_device: int | None = None, keep_label: str | None = None) -> None:
+        prev_label = keep_label or self.mic_combo.currentText()
+        prev_data = keep_device if keep_device is not None else self.mic_combo.currentData()
+
+        self.mic_combo.blockSignals(True)
+        self.mic_combo.clear()
+        self.mic_combo.addItem("По умолчанию (системный)", None)
+        for i, dev in enumerate(sd.query_devices()):
+            if dev["max_input_channels"] > 0:
+                api_name = sd.query_hostapis(dev["hostapi"])["name"]
+                if "WDM-KS" in api_name:
+                    continue
+                self.mic_combo.addItem(f"[{api_name}] {dev['name']}", i)
+
+        if prev_data is None and keep_device is None and not keep_label:
+            self.mic_combo.setCurrentIndex(0)
+        elif prev_label and prev_label != "По умолчанию (системный)":
+            tidx = self.mic_combo.findText(prev_label)
+            if tidx >= 0:
+                self.mic_combo.setCurrentIndex(tidx)
+            else:
+                midx = self.mic_combo.findData(prev_data)
+                self.mic_combo.setCurrentIndex(midx if midx >= 0 else 0)
+        elif prev_data is not None:
+            midx = self.mic_combo.findData(prev_data)
+            self.mic_combo.setCurrentIndex(midx if midx >= 0 else 0)
+        else:
+            self.mic_combo.setCurrentIndex(0)
+        self.mic_combo.blockSignals(False)
 
     def refresh_history(self) -> None:
         entries = load_history()
@@ -789,8 +1155,8 @@ class SettingsWindow(QWidget):
     def _on_save(self) -> None:
         seq = self.hotkey_edit.keySequence().toString().strip().lower()
         new_hotkey = seq if seq else self._cfg.hotkey
-        new_device = self.device_combo.currentData()
-        reload_needed = new_device != self._cfg.device
+        new_quant = self.quant_combo.currentData()
+        reload_needed = new_quant != self._cfg.quantization
 
         self._cfg.hotkey = new_hotkey
         self._cfg.record_mode = self.mode_combo.currentData()
@@ -798,7 +1164,8 @@ class SettingsWindow(QWidget):
         self._cfg.show_overlay = self.sw_overlay.isChecked()
         self._cfg.restore_clipboard = self.sw_restore_clip.isChecked()
         self._cfg.autostart = self.sw_autostart.isChecked()
-        self._cfg.device = new_device
+        self._cfg.device = "cpu"
+        self._cfg.quantization = new_quant
         self._cfg.use_vad_segmentation = self.sw_vad_seg.isChecked()
         self._cfg.vad_threshold = self.sl_thresh.value() / 100.0
         self._cfg.auto_stop_silence_ms = self.sl_auto_silence.value()
@@ -808,6 +1175,15 @@ class SettingsWindow(QWidget):
 
         self.settings_applied.emit(self._cfg, reload_needed)
 
-    def closeEvent(self, event) -> None:
-        event.ignore()
+    def _hide_to_tray(self) -> None:
+        self._tooltip_filter.hide_tip()
         self.hide()
+
+    def closeEvent(self, event) -> None:
+        self._tooltip_filter.hide_tip()
+        app_inst = QApplication.instance()
+        if app_inst is not None and app_inst.closingDown():
+            event.accept()
+            return
+        event.ignore()
+        self.quit_requested.emit()
