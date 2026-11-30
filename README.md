@@ -1,16 +1,31 @@
-# Windows Voice Input (GigaAM v4 + Silero VAD)
+# Windows Voice Input ([GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) + [Silero-VAD](https://github.com/snakers4/silero-vad))
 
-Локальный оффлайн-голосовой ввод для Windows поверх любых окон и браузеров.
+Локальный STT. Оффлайн-голосовой ввод для Windows поверх любых окон и браузеров.
 
 ## Возможности
-- Двуязычное распознавание речи (RU + EN) на базе **GigaAM-v4 E2E RNN-T** (пунктуация, заглавные буквы и цифры из коробки)
-- Базовая модель в **ONNX FP16** + переключение точности **FP16 / INT8** прямо в настройках (при первом выборе `INT8` модель автоматически квантуется из `FP16` и сохраняется рядом)
+- Двуязычное распознавание речи (RU + EN) на базе **GigaAM-v4 E2E RNN-T** (пунктуация, заглавные буквы и цифры)
 - Потоковый **Silero VAD** (авто-стоп по тишине + сегментация длинной речи)
-- Режимы: Авто-стоп, Toggle, Push-to-Talk
-- Быстрый инференс на **CPU** (`FP16` / `INT8`)
-- Системный трей, плавающий индикатор, история записей и автозапуск Windows
+- Режимы: **авто-стоп, ручной, удержание**
+- Системный трей, автозапуск Windows, плавающий индикатор и история записей 
+- Базовая модель в **ONNX FP16** + переключение точности **FP16 / INT8** прямо в настройках (при первом выборе `INT8` модель автоматически квантуется из `FP16` и сохраняется рядом)
+---
 
-## Установка и запуск из исходников
+<img width="653" height="597" alt="изображение" src="https://github.com/user-attachments/assets/34cd39d6-c23e-44c6-bf04-96bcdf833d26" />
+<img width="652" height="595" alt="изображение" src="https://github.com/user-attachments/assets/248602c9-29f7-44d3-95ed-5fabf484b20b" />
+
+
+## Установка
+### Готовый
+[Setup.exe](https://github.com/sln77/WindowsVoiceInput/releases/download/1.10/WindowsVoiceInput_Setup.exe)
+
+---
+**Сборка в `.exe`**
+```powershell
+cd WindowsVoiceInput
+.\build_exe.bat
+```
+---
+### Из исходников
 ```powershell
 python -m venv .venv
 .venv\Scripts\Activate.ps1
@@ -27,7 +42,5 @@ python -m app.main
 python download_models.py --with-int8
 ```
 
-## Сборка в `.exe`
-```powershell
-.\build_exe.bat
-```
+## Благодарности
+**Огромная благодарность за модель команде [ai-sage](https://huggingface.co/ai-sage)**
